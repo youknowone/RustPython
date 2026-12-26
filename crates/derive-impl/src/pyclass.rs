@@ -1363,7 +1363,6 @@ fn is_string_slot_ref(ty: &syn::Type) -> bool {
 
 fn has_native_slot_signature(
     sig: &syn::Signature,
-    middle_arg: Option<&str>,
     return_matches: impl FnOnce(&syn::Type) -> bool,
 ) -> bool {
     let mut args = sig.inputs.iter();
@@ -1373,9 +1372,6 @@ fn has_native_slot_signature(
                 && is_native_slot_named_type(&reference.elem, name)))
     };
     borrowed(args.next(), "PyObject")
-        && middle_arg.is_none_or(|name| {
-            matches!(args.next(), Some(syn::FnArg::Typed(arg)) if is_native_slot_named_type(&arg.ty, name))
-        })
         && borrowed(args.next(), "VirtualMachine")
         && args.next().is_none()
         && matches!(&sig.output, syn::ReturnType::Type(_, ty)
@@ -1455,61 +1451,10 @@ where
 
         let py_name = item_meta.method_name()?;
         let coexist = item_meta.coexist()?;
-
-        // An exact native signature is sugar for #[pyslot]: register the
-        // function itself. Do not change the meaning of ordinary methods.
-        let string_slot = matches!(py_name.as_str(), "__str__" | "__repr__");
-        let native_slot = match py_name.as_str() {
-            "__str__" | "__repr__" => {
-                has_native_slot_signature(func.sig(), None, is_string_slot_ref)
-            }
-            "__hash__" => has_native_slot_signature(func.sig(), None, |ty| {
-                is_native_slot_named_type(ty, "PyHash")
-            }),
-            "__init__" => has_native_slot_signature(
-                func.sig(),
-                Some("FuncArgs"),
-                |ty| matches!(ty, syn::Type::Tuple(tuple) if tuple.elems.is_empty()),
-            ),
-            _ => false,
-        };
-        let direct_slot = native_slot
-            && self.inner.attr_name == AttrName::Method
-            && !coexist
-            && !item_meta.raw()?;
-        if let Some(init_args) = item_meta.inner()._optional_path("init_args")? {
-            if !direct_slot || py_name != "__init__" || args.context.typed_init_payload.is_none() {
-                bail_span!(
-                    init_args,
-                    "init_args requires a direct FuncArgs __init__ in the class impl"
-                );
-            }
-            if item_meta.inner().contains_key("text_signature") {
-                bail_span!(
-                    init_args,
-                    "init_args cannot be combined with text_signature"
-                );
-            }
-            args.context
-                .init_signatures
-                .push(init_signature(&init_args, args.cfgs));
-        }
-        if direct_slot {
-            let slot = py_name.trim_matches('_');
-            let slot_ident = Ident::new(slot, ident.span());
-            if string_slot {
-                args.context
-                    .add_string_slot_doc(&py_name, args.attrs, args.cfgs);
-            }
-            args.context.extend_slots_items.add_item(
-                ident.clone(),
-                vec![format!("(slot {slot})")],
-                args.cfgs.to_vec(),
-                quote_spanned! { ident.span() => slots.#slot_ident.store(Some(Self::#ident as _)); },
-                2,
-            );
-            return Ok(());
-        }
+        let drop_kwargs_when_new_overridden = item_meta.drop_kwargs_when_new_overridden()?;
+        let uses_drop_kwargs_when_new_overridden = item_meta
+            .inner()
+            .contains_key("drop_kwargs_when_new_overridden");
 
         if py_name == "__init__"
             && !coexist
@@ -1528,11 +1473,50 @@ where
                 cfgs.to_vec(),
                 quote_spanned! { ident.span() =>
                     slots.init.store(Some(|obj, args, vm| {
-                        ::rustpython_vm::types::invoke_typed_initializer::<#payload, #arg_ty>(
+                        ::rustpython_vm::types::invoke_typed_initializer::<#payload, #arg_ty, #drop_kwargs_when_new_overridden>(
                             obj, args, vm, Self::#ident,
                         )
                     }));
                 },
+                2,
+            );
+            return Ok(());
+        }
+
+        if uses_drop_kwargs_when_new_overridden {
+            return Err(syn::Error::new(
+                ident.span(),
+                "`drop_kwargs_when_new_overridden` is only valid on a typed `#[pymethod] __init__`",
+            ));
+        }
+
+        // An exact native signature is sugar for #[pyslot]: register the
+        // function itself. Do not change the meaning of ordinary methods.
+        let string_slot = matches!(py_name.as_str(), "__str__" | "__repr__");
+        let native_slot = if string_slot {
+            has_native_slot_signature(func.sig(), is_string_slot_ref)
+        } else {
+            py_name == "__hash__"
+                && has_native_slot_signature(func.sig(), |ty| {
+                    is_native_slot_named_type(ty, "PyHash")
+                })
+        };
+        if native_slot
+            && self.inner.attr_name == AttrName::Method
+            && !coexist
+            && !item_meta.raw()?
+        {
+            let slot = py_name.trim_matches('_');
+            let slot_ident = Ident::new(slot, ident.span());
+            if string_slot {
+                args.context
+                    .add_string_slot_doc(&py_name, args.attrs, args.cfgs);
+            }
+            args.context.extend_slots_items.add_item(
+                ident.clone(),
+                vec![format!("(slot {slot})")],
+                args.cfgs.to_vec(),
+                quote_spanned! { ident.span() => slots.#slot_ident.store(Some(Self::#ident as _)); },
                 2,
             );
             return Ok(());
@@ -1551,7 +1535,7 @@ where
             if py_name == "__init__" {
                 return Err(syn::Error::new(
                     ident.span(),
-                    "`#[pymethod] __init__` requires a borrowed receiver, owned FromArgs input (or the exact raw FuncArgs slot signature), &VirtualMachine, and PyResult<()> to register the init slot directly.",
+                    "`#[pymethod] __init__` requires a borrowed receiver, owned FromArgs input, &VirtualMachine, and PyResult<()> to register the init slot directly.",
                 ));
             }
             const FORBIDDEN_SLOT_METHODS: &[(&str, &str)] = &[
@@ -2115,8 +2099,13 @@ impl ToTokens for GetSetNursery {
 struct MethodItemMeta(ItemMetaInner);
 
 impl ItemMeta for MethodItemMeta {
-    const ALLOWED_NAMES: &'static [&'static str] =
-        &["name", "raw", "coexist", "text_signature", "init_args"];
+    const ALLOWED_NAMES: &'static [&'static str] = &[
+        "name",
+        "raw",
+        "coexist",
+        "text_signature",
+        "drop_kwargs_when_new_overridden",
+    ];
 
     fn from_inner(inner: ItemMetaInner) -> Self {
         Self(inner)
@@ -2134,6 +2123,10 @@ impl MethodItemMeta {
 
     fn coexist(&self) -> Result<bool> {
         self.inner()._bool("coexist")
+    }
+
+    fn drop_kwargs_when_new_overridden(&self) -> Result<bool> {
+        self.inner()._bool("drop_kwargs_when_new_overridden")
     }
 
     fn method_name(&self) -> Result<String> {
@@ -2927,8 +2920,8 @@ fn extract_impl_attrs(attr: PunctuatedNestedMeta, item: &Ident) -> Result<Extrac
     for attr in attr {
         match attr {
             NestedMeta::Meta(Meta::List(list)) => {
-                let path = &list.path;
                 let nested = nested_meta(&list)?;
+                let path = &list.path;
                 if path.is_ident("with") {
                     for meta in nested {
                         let NestedMeta::Meta(Meta::Path(path)) = &meta else {
@@ -3284,43 +3277,6 @@ mod text_signature_tests {
     use super::*;
 
     #[test]
-    fn direct_initializer_arguments_supply_class_signature() {
-        let items: syn::Item = parse_quote! {
-            impl Py<Example> {
-                #[pymethod(init_args = ExampleArgs)]
-                fn __init__(obj: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-                    todo!()
-                }
-            }
-        };
-        let tokens = impl_pyclass_impl(parse_quote!(with(Constructor)), items.clone())
-            .unwrap()
-            .to_string();
-        assert!(
-            tokens
-                .contains("< ExampleArgs as :: rustpython_vm :: function :: FromArgs > :: PARAMS")
-        );
-        assert!(tokens.contains(
-            "< ExampleArgs as :: rustpython_vm :: function :: FromArgs > :: TEXT_SIGNATURE"
-        ));
-        assert!(tokens.contains("slots . init . store (Some (Self :: __init__ as _))"));
-        assert!(!tokens.contains("invoke_typed_initializer"));
-
-        let err = impl_pyclass_impl(parse_quote!(with(Initializer)), items).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("direct __init__ signature cannot be combined")
-        );
-        assert!(
-            impl_pyclass_impl(
-                parse_quote!(with(Constructor), init_args(ExampleArgs)),
-                parse_quote!(impl Py<Example> {}),
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
     fn class_doc_reuses_argument_overrides_and_central_docs() {
         for (init, ctor) in [(true, false), (false, true), (true, true)] {
             let tokens =
@@ -3388,7 +3344,7 @@ mod native_slot_tests {
     use super::*;
 
     #[test]
-    fn exact_init_signature_installs_slot_directly() {
+    fn raw_funcargs_init_is_rejected() {
         let tokens = impl_pyclass_impl(
             parse_quote!(),
             parse_quote! {
@@ -3406,9 +3362,10 @@ mod native_slot_tests {
         )
         .unwrap()
         .to_string();
-        assert!(tokens.contains("slots . init . store (Some (Self :: __init__ as _))"));
-        assert!(!tokens.contains("IntoPyNativeFn"));
-        assert!(!tokens.contains("PyMethodDef :: new_const"));
+        assert!(tokens.contains("compile_error"));
+        assert!(tokens.contains("to register the init slot directly"));
+        assert!(!tokens.contains("slots . init . store"));
+        assert!(!tokens.contains("invoke_typed_initializer"));
     }
 
     #[test]
@@ -3429,12 +3386,57 @@ mod native_slot_tests {
             .unwrap()
             .to_string();
         assert!(tokens.contains("slots . init . store"));
-        assert!(tokens.contains("invoke_typed_initializer"));
+        assert!(tokens.contains("invoke_typed_initializer :: < Example , ExampleArgs , false >"));
         assert!(tokens.contains("FromArgs > :: PARAMS"));
         assert!(tokens.contains("FromArgs > :: TEXT_SIGNATURE"));
         assert!(tokens.contains("Py :: < Example > :: __INIT_SIGNATURE"));
         assert!(!tokens.contains("IntoPyNativeFn"));
         assert!(!tokens.contains("PyMethodDef :: new_const"));
+    }
+
+    #[test]
+    fn typed_init_drop_kwargs_when_new_overridden_selects_const() {
+        let tokens = impl_pyclass_impl(
+            parse_quote!(flags(BASETYPE)),
+            parse_quote! {
+                impl Py<Example> {
+                    #[pymethod(drop_kwargs_when_new_overridden)]
+                    fn __init__(
+                        &self,
+                        args: ExampleArgs,
+                        vm: &VirtualMachine,
+                    ) -> PyResult<()> {
+                        todo!()
+                    }
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+        assert!(tokens.contains("invoke_typed_initializer :: < Example , ExampleArgs , true >"));
+        assert!(!tokens.contains("invoke_typed_initializer :: < Example , ExampleArgs , false >"));
+        assert!(tokens.contains("slots . init . store"));
+        assert!(tokens.contains("Py :: < Example > :: __INIT_SIGNATURE"));
+    }
+
+    #[test]
+    fn drop_kwargs_when_new_overridden_rejects_non_init() {
+        let tokens = impl_pyclass_impl(
+            parse_quote!(),
+            parse_quote! {
+                impl Py<Example> {
+                    #[pymethod(drop_kwargs_when_new_overridden)]
+                    fn append(&self, object: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+                        todo!()
+                    }
+                }
+            },
+        )
+        .unwrap()
+        .to_string();
+        assert!(tokens.contains("compile_error"));
+        assert!(tokens.contains("only valid on a typed"));
+        assert!(!tokens.contains("slots . init . store"));
     }
 
     #[test]

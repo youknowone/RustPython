@@ -2216,16 +2216,22 @@ pub trait Initializer: PyPayload {
     #[inline]
     #[pyslot]
     fn slot_init(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-        invoke_typed_initializer::<Self, Self::Args>(zelf, args, vm, Self::init)
+        invoke_typed_initializer::<Self, Self::Args, false>(zelf, args, vm, Self::init)
     }
 
     fn init(zelf: &Py<Self>, args: Self::Args, vm: &VirtualMachine) -> PyResult<()>;
 }
 
 // Shared by the trait and by the typed #[pymethod] slot wrapper.
+// Extra keywords are ignored when DROP_KWARGS_WHEN_NEW_OVERRIDDEN is set and a
+// subclass replaced tp_new. Removed kwargs stay alive until init returns.
 #[doc(hidden)]
 #[inline]
-pub fn invoke_typed_initializer<T: PyPayload, A: FromArgs>(
+pub fn invoke_typed_initializer<
+    T: PyPayload,
+    A: FromArgs,
+    const DROP_KWARGS_WHEN_NEW_OVERRIDDEN: bool,
+>(
     zelf: &PyObject,
     args: FuncArgs,
     vm: &VirtualMachine,
@@ -2241,6 +2247,20 @@ pub fn invoke_typed_initializer<T: PyPayload, A: FromArgs>(
             );
             return Err(err);
         }
+    };
+    let (args, _dropped_kwargs) = if DROP_KWARGS_WHEN_NEW_OVERRIDDEN && !args.kwargs.is_empty() {
+        let cls = zelf.class();
+        let base = T::class(&vm.ctx);
+        if !cls.is(base) && cls.slots.new.load().map(fn_addr) != base.slots.new.load().map(fn_addr)
+        {
+            let mut args = args;
+            let dropped_kwargs = core::mem::take(&mut args.kwargs);
+            (args, Some(dropped_kwargs))
+        } else {
+            (args, None)
+        }
+    } else {
+        (args, None)
     };
     let args: A = args.bind_for(vm, Callee::of::<T>(vm))?;
     init(zelf, args, vm)

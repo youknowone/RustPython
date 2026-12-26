@@ -455,36 +455,11 @@ impl PyList {
     flags(BASETYPE, SEQUENCE, _MATCH_SELF, LIST_SUBCLASS)
 )]
 impl Py<PyList> {
-    // FuncArgs preserves the subclass-specific binding below. Use the same
-    // argument type for class-call metadata without adding a runtime binder.
-    #[pymethod(init_args = PositionalIterable)]
-    fn __init__(zelf: &PyObject, args: FuncArgs, vm: &VirtualMachine) -> PyResult<()> {
-        let list_type = vm.ctx.types.list_type;
-        let cls = zelf.class();
-        let uses_list_new = {
-            let cls_new = cls.slots.new.load().map(crate::types::fn_addr);
-            let list_new = list_type.slots.new.load().map(crate::types::fn_addr);
-            cls_new == list_new
-        };
-        let args: PositionalIterable = if cls.is(list_type) || uses_list_new {
-            args.bind_for(vm, PyList::NAME)?
-        } else {
-            match args.args.as_slice() {
-                [] => PositionalIterable {
-                    iterable: OptionalArg::Missing,
-                },
-                [iterable] => PositionalIterable {
-                    iterable: OptionalArg::Present(iterable.clone()),
-                },
-                slice => {
-                    return Err(vm.new_arity_type_error(PyList::NAME, 0..=1, slice.len()));
-                }
-            }
-        };
-        let zelf = zelf.try_to_ref::<PyList>(vm)?;
-        zelf.clear();
+    #[pymethod(drop_kwargs_when_new_overridden)]
+    fn __init__(&self, args: PositionalIterable, vm: &VirtualMachine) -> PyResult<()> {
+        self.clear();
         if let OptionalArg::Present(iterable) = args.iterable {
-            zelf.extend(iterable, vm)?;
+            self.extend(iterable, vm)?;
         }
         Ok(())
     }
@@ -1312,7 +1287,8 @@ fn vectorcall_list(
     let zelf: &Py<PyType> = zelf_obj.downcast_ref().unwrap();
     let obj = PyList::default().into_ref_with_type(vm, zelf.to_owned())?;
     let func_args = FuncArgs::from_vectorcall_owned(args, nargs, kwnames, vm)?;
-    Py::<PyList>::__init__(obj.as_object(), func_args, vm)?;
+    let args: PositionalIterable = func_args.bind_for(vm, PyList::NAME)?;
+    Py::<PyList>::__init__(&obj, args, vm)?;
     Ok(obj.into())
 }
 
